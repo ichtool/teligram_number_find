@@ -1,25 +1,33 @@
 """
 ================================================================================
-  Telegram Bot  —  Full Edition
-  Welcome Lure + Editable Texts + Bot Token Manager
+  Telegram Bot  —  Railway-Ready Edition
+  Welcome Lure + Editable Texts + Bot Token Manager + Health Check
 ================================================================================
-  Run:      python react.py
+  Run locally:     python tg_number.py
+  Run on Railway:  Auto-detected via Procfile (worker: python tg_number.py)
 
-  ADMIN can:
-    ✓ Edit welcome message
-    ✓ Edit verify button text
-    ✓ Change bot token (auto-restart)
-    ✓ Reset to default token
+  Features:
+    ✓ Welcome lure text (editable via admin panel)
+    ✓ Verify button text (editable)
+    ✓ Bot token manager (change token from admin panel, auto-restart)
+    ✓ Phone number collection (single "Claim Access" button)
+    ✓ Auto-react up to 50 emojis on groups/channels
+    ✓ Channel view stats
+    ✓ Contacts list
+    ✓ Multi-owner support
+    ✓ Railway health check server (PORT env var)
 ================================================================================
 """
 
-import re
 import os
+import re
 import sys
 import asyncio
 import sqlite3
 import random
 import logging
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone
 
 from telegram import (
@@ -49,9 +57,13 @@ from telegram.ext import (
 # ============================================================================
 # CONFIG
 # ============================================================================
-DEFAULT_BOT_TOKEN = "9048975009:AAF9Dy2vQdn0v_6IDK1x0iaZR0aSeQ1PxqI"
-ADMIN_ID  = 8978886616
-DB_PATH   = "bot.db"
+BOT_TOKEN = os.environ.get(
+    "BOT_TOKEN",
+    "9048975009:AAF9Dy2vQdn0v_6IDK1x0iaZR0aSeQ1PxqI",
+)
+ADMIN_ID  = int(os.environ.get("ADMIN_ID", "8978886616"))
+DB_PATH   = os.environ.get("DB_PATH", "bot.db")
+PORT      = int(os.environ.get("PORT", "8080"))
 MAX_EMOJIS_PER_CHAT = 50
 
 DEFAULT_POOL = [
@@ -82,7 +94,7 @@ DEFAULT_WELCOME = """🎉 *Welcome to GlobalConnect* 🎉
 
 DEFAULT_VERIFY_BUTTON = "✅ Claim Access"
 
-TOKEN_REGEX = re.compile(r'^\d+:[A-Za-z0-9_-]{20,}$')
+TOKEN_REGEX = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
 # ============================================================================
 
 logging.basicConfig(
@@ -93,6 +105,36 @@ logger = logging.getLogger(__name__)
 
 
 # ============================================================================
+# HEALTH CHECK SERVER (Railway ke liye)
+# ============================================================================
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Bot is alive")
+
+    def log_message(self, *args):
+        pass  # silence
+
+
+def start_health_server():
+    """Small HTTP server so Railway sees a live port and doesn't kill the worker."""
+    try:
+        server = HTTPServer(("0.0.0.0", PORT), _HealthHandler)
+        logger.info(f"Health-check server listening on port {PORT}")
+        server.serve_forever()
+    except Exception as e:
+        logger.error(f"Health server error: {e}")
+
+
+def launch_health_thread():
+    t = threading.Thread(target=start_health_server, daemon=True)
+    t.start()
+    return t
+
+
+# ============================================================================
 # DATABASE
 # ============================================================================
 def _now():
@@ -100,7 +142,7 @@ def _now():
 
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -147,7 +189,7 @@ def set_config(key, value):
     conn.execute(
         "INSERT INTO config (key, value) VALUES (?,?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (key, value)
+        (key, value),
     )
     conn.commit()
     conn.close()
@@ -161,11 +203,10 @@ def del_config(key):
 
 
 def get_active_token():
-    """Get token from DB if set, else fall back to hardcoded default."""
     stored = get_config("bot_token")
     if stored and TOKEN_REGEX.match(stored):
         return stored
-    return DEFAULT_BOT_TOKEN
+    return BOT_TOKEN
 
 
 def is_owner(uid):
@@ -216,7 +257,7 @@ def save_contact(user_id, phone, first, last, username):
              phone_number=excluded.phone_number, first_name=excluded.first_name,
              last_name=excluded.last_name, username=excluded.username,
              shared_at=excluded.shared_at""",
-        (user_id, phone, first, last, username, _now())
+        (user_id, phone, first, last, username, _now()),
     )
     conn.commit()
     conn.close()
@@ -250,13 +291,15 @@ def ensure_chat(chat_id, title, chat_type, added_by):
     conn = db()
     row = conn.execute("SELECT * FROM chats WHERE chat_id=?", (chat_id,)).fetchone()
     if row:
-        conn.execute("UPDATE chats SET title=?, chat_type=?, is_active=1, last_seen=? WHERE chat_id=?",
-                     (title, chat_type, _now(), chat_id))
+        conn.execute(
+            "UPDATE chats SET title=?, chat_type=?, is_active=1, last_seen=? WHERE chat_id=?",
+            (title, chat_type, _now(), chat_id),
+        )
     else:
         conn.execute(
             "INSERT INTO chats (chat_id,title,chat_type,added_by,added_at,last_seen,reactions_count) "
             "VALUES (?,?,?,?,?,?,?)",
-            (chat_id, title, chat_type, added_by, _now(), _now(), 50)
+            (chat_id, title, chat_type, added_by, _now(), _now(), 50),
         )
         for e in DEFAULT_POOL:
             conn.execute("INSERT OR IGNORE INTO emoji_pool (chat_id, emoji) VALUES (?,?)",
@@ -367,7 +410,6 @@ def parse_emoji_tokens(text):
 
 
 async def verify_bot_token(token):
-    """Verify a Telegram bot token by calling getMe. Returns bot info or None."""
     try:
         temp_bot = Bot(token=token)
         async with temp_bot:
@@ -379,7 +421,7 @@ async def verify_bot_token(token):
 
 
 def restart_process():
-    """Restart the Python process. Called after token change."""
+    """Restart the python process. Works on Linux (Railway) and Windows (local)."""
     logger.info("Restarting bot process...")
     try:
         python = sys.executable
@@ -407,7 +449,7 @@ async def send_reactions(bot, chat_id, message_id, emojis):
     try:
         await bot.set_message_reaction(
             chat_id=chat_id, message_id=message_id,
-            reaction=[ReactionTypeEmoji(emoji=e) for e in emojis]
+            reaction=[ReactionTypeEmoji(emoji=e) for e in emojis],
         )
         return True, f"{len(emojis)} reactions"
     except Exception as e:
@@ -416,7 +458,7 @@ async def send_reactions(bot, chat_id, message_id, emojis):
         try:
             await bot.set_message_reaction(
                 chat_id=chat_id, message_id=message_id,
-                reaction=[ReactionTypeEmoji(emoji=e) for e in emojis[:3]]
+                reaction=[ReactionTypeEmoji(emoji=e) for e in emojis[:3]],
             )
             return True, "3 reactions"
         except Exception:
@@ -424,7 +466,7 @@ async def send_reactions(bot, chat_id, message_id, emojis):
     try:
         await bot.set_message_reaction(
             chat_id=chat_id, message_id=message_id,
-            reaction=[ReactionTypeEmoji(emoji=emojis[0])]
+            reaction=[ReactionTypeEmoji(emoji=emojis[0])],
         )
         return True, "1 reaction"
     except Exception:
@@ -503,7 +545,7 @@ async def show_channels(update, context):
     await q.message.edit_text(
         f"📢 Channels ({len(chats)})",
         reply_markup=InlineKeyboardMarkup(buttons),
-        parse_mode="Markdown"
+        parse_mode="Markdown",
     )
 
 
@@ -569,7 +611,7 @@ async def show_contacts(update, context):
     if not contacts:
         await q.message.edit_text(
             "📞 *No phone numbers yet.*",
-            reply_markup=kb_back(), parse_mode="Markdown"
+            reply_markup=kb_back(), parse_mode="Markdown",
         )
         return
     lines = [f"📞 *Contacts* ({len(contacts)})\n"]
@@ -638,10 +680,7 @@ async def show_welcome(update, context):
 
 
 async def show_token_page(update, context):
-    """Bot Token Manager page."""
     stored = get_config("bot_token")
-
-    # Get current bot info
     try:
         me = await context.bot.get_me()
         current_username = me.username
@@ -651,11 +690,11 @@ async def show_token_page(update, context):
         current_id = "?"
 
     if stored and TOKEN_REGEX.match(stored):
-        source = "✅ Custom (from config)"
+        source = "✅ Custom (saved in DB)"
         masked = stored[:8] + "•" * 10 + stored[-6:]
     else:
-        source = "⚙️ Default (hardcoded in script)"
-        masked = DEFAULT_BOT_TOKEN[:8] + "•" * 10 + DEFAULT_BOT_TOKEN[-6:]
+        source = "⚙️ Default (from env / hardcoded)"
+        masked = BOT_TOKEN[:8] + "•" * 10 + BOT_TOKEN[-6:]
 
     text = (
         "🔑 *Bot Token Manager*\n\n"
@@ -664,11 +703,8 @@ async def show_token_page(update, context):
         f"  ID: `{current_id}`\n\n"
         f"*Token source:* {source}\n"
         f"*Token:* `{masked}`\n\n"
-        "⚠️ *Warning:*\n"
-        "• Changing token will *restart* the bot\n"
-        "• If it's a different bot, do `/start` on it again\n"
-        "• Bad token = bot won't start — reset from here if stuck\n\n"
-        "Only change if you know what you're doing."
+        "⚠️ Changing token will *restart* the bot.\n"
+        "Bad tokens are rejected automatically."
     )
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("✏️ Change Token", callback_data="edit:token")],
@@ -704,15 +740,13 @@ async def on_callback(update, context):
         user_states[q.from_user.id] = {"action": "edit_welcome"}
         await q.message.reply_text(
             "✏️ Send the new welcome message.\n\n"
-            "*Markdown supported:* `*bold*`, `_italic_`\n\n"
-            "Send anything — even a screenshot-worthy lure. 👀",
-            parse_mode="Markdown"
+            "*Markdown supported:* `*bold*`, `_italic_`",
+            parse_mode="Markdown",
         )
     elif data == "edit:btn":
         user_states[q.from_user.id] = {"action": "edit_button"}
         await q.message.reply_text(
-            "✏️ Send new button text (1-30 chars).\n\n"
-            "Examples: `✅ Verify`, `🎁 Claim Access`, `🚀 Start Now`"
+            "✏️ Send new button text (1-30 chars)."
         )
     elif data == "reset:welcome":
         del_config("welcome_message")
@@ -726,37 +760,26 @@ async def on_callback(update, context):
         user_states[q.from_user.id] = {"action": "edit_token"}
         await q.message.reply_text(
             "🔑 *Send the new bot token.*\n\n"
-            "*How to get one:*\n"
-            "1. Open @BotFather\n"
-            "2. `/mybots` → select bot → API Token\n"
-            "3. Copy the token and paste here\n\n"
-            "⚠️ *Format:* `123456789:ABCdefGHI...`\n\n"
-            "*Safety check:* The bot will verify the token\n"
-            "before saving. Invalid tokens are rejected.\n\n"
-            "*Cancel:* send /cancel",
-            parse_mode="Markdown"
+            "*Format:* `123456789:ABCdefGHI...`\n\n"
+            "Send /cancel to abort.",
+            parse_mode="Markdown",
         )
     elif data == "reset:token":
-        user_states[q.from_user.id] = {"action": "confirm_reset_token"}
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ Yes, reset & restart", callback_data="confirm:reset:token")],
             [InlineKeyboardButton("❌ Cancel", callback_data="menu:token")],
         ])
         await q.message.reply_text(
             "♻️ *Reset to default token?*\n\n"
-            "This will switch back to the hardcoded token\n"
-            "and restart the bot.",
-            reply_markup=kb,
-            parse_mode="Markdown"
+            "The bot will restart with the default token.",
+            reply_markup=kb, parse_mode="Markdown",
         )
     elif data == "confirm:reset:token":
         user_states.pop(q.from_user.id, None)
         del_config("bot_token")
         await q.message.edit_text(
-            "♻️ Token reset to default.\n\n"
-            "🔄 *Restarting in 3 seconds...*\n\n"
-            "The bot will reconnect shortly.",
-            parse_mode="Markdown"
+            "♻️ Token reset. 🔄 *Restarting in 3 seconds...*",
+            parse_mode="Markdown",
         )
         asyncio.create_task(delayed_restart(3))
     elif data.startswith("ch:"):
@@ -827,7 +850,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/contacts — phone numbers\n"
             "/stats — statistics\n"
             "/settoken — change bot token",
-            parse_mode="Markdown"
+            parse_mode="Markdown",
         )
         return
 
@@ -874,7 +897,7 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user.id, contact.phone_number,
         contact.first_name or user.first_name or "",
         contact.last_name or user.last_name or "",
-        user.username or ""
+        user.username or "",
     )
 
     note = (
@@ -892,10 +915,9 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await msg.reply_text(
         "✅ *Access granted!*\n\n"
-        "You're now part of our global community.\n"
-        "Watch this space for your reward 🎁",
+        "You're now part of our global community.",
         reply_markup=ReplyKeyboardRemove(),
-        parse_mode="Markdown"
+        parse_mode="Markdown",
     )
 
 
@@ -910,15 +932,12 @@ async def cmd_admin(update, context):
 
 
 async def cmd_settoken(update, context):
-    """Quick command to change token."""
     if not is_owner(update.effective_user.id):
         return
     user_states[update.effective_user.id] = {"action": "edit_token"}
     await update.message.reply_text(
-        "🔑 Send new bot token.\n\n"
-        "Get it from @BotFather → `/mybots` → API Token\n\n"
-        "Send /cancel to abort.",
-        parse_mode="Markdown"
+        "🔑 Send new bot token.\n\nSend /cancel to abort.",
+        parse_mode="Markdown",
     )
 
 
@@ -936,7 +955,7 @@ async def cmd_editwelcome(update, context):
     user_states[update.effective_user.id] = {"action": "edit_welcome"}
     await update.message.reply_text(
         f"✏️ *Current welcome:*\n\n{welcome}\n\nSend new welcome text now.",
-        parse_mode="Markdown"
+        parse_mode="Markdown",
     )
 
 
@@ -1027,7 +1046,7 @@ async def cmd_react(update, context):
     emoji = (context.args[0] if context.args else "👍").strip() or "👍"
     ok, info = await send_reactions(
         context.bot, update.effective_chat.id,
-        msg.reply_to_message.message_id, [emoji]
+        msg.reply_to_message.message_id, [emoji],
     )
     await msg.reply_text(f"{'✅ ' + emoji if ok else '❌ ' + info[:150]}")
 
@@ -1056,7 +1075,7 @@ async def cmd_stats(update, context):
     await update.message.reply_text(
         f"📊 Owners: *{owner_count()}*\nContacts: *{contact_count()}*\n"
         f"Chats: *{len(chats)}*\nEmojis: *{total}*",
-        parse_mode="Markdown"
+        parse_mode="Markdown",
     )
 
 
@@ -1075,7 +1094,6 @@ async def on_message(update, context):
     if st:
         action = st.get("action")
 
-        # ---- EDIT WELCOME ----
         if action == "edit_welcome":
             new_text = (msg.text or "").strip()
             if not new_text:
@@ -1084,17 +1102,12 @@ async def on_message(update, context):
             set_config("welcome_message", new_text)
             user_states.pop(user.id, None)
             await msg.reply_text(
-                "✅ *Welcome updated!*\n\n"
-                "*Preview:*\n"
-                "─────────────\n"
-                f"{new_text}\n"
-                "─────────────\n\n"
-                "*Users will see this on /start.*",
-                parse_mode="Markdown"
+                "✅ *Welcome updated!*\n\n*Preview:*\n─────────────\n"
+                f"{new_text}\n─────────────",
+                parse_mode="Markdown",
             )
             return
 
-        # ---- EDIT BUTTON ----
         if action == "edit_button":
             btn = (msg.text or "").strip()
             if not btn or len(btn) > 30:
@@ -1102,61 +1115,42 @@ async def on_message(update, context):
                 return
             set_config("verify_button", btn)
             user_states.pop(user.id, None)
-            await msg.reply_text(
-                f"✅ Button updated to: `{btn}`",
-                parse_mode="Markdown"
-            )
+            await msg.reply_text(f"✅ Button updated: `{btn}`", parse_mode="Markdown")
             return
 
-        # ---- EDIT TOKEN ----
         if action == "edit_token":
             new_token = (msg.text or "").strip()
-
-            # Format check
             if not TOKEN_REGEX.match(new_token):
                 await msg.reply_text(
-                    "❌ *Invalid format.*\n\n"
-                    "Expected: `123456789:ABCdef...`\n"
-                    "Try again or send /cancel",
-                    parse_mode="Markdown"
+                    "❌ *Invalid format.*\n\nExpected: `123456789:ABCdef...`\n"
+                    "Try again or /cancel",
+                    parse_mode="Markdown",
                 )
-                return  # keep state so they can retry
+                return
 
-            # Verify via getMe
             await msg.reply_text("🔍 Verifying token with Telegram…")
             info = await verify_bot_token(new_token)
-
             if not info:
                 await msg.reply_text(
-                    "❌ *Token is invalid or revoked.*\n\n"
-                    "Telegram rejected it. Reasons:\n"
-                    "• Token was revoked\n"
-                    "• Copy-paste error (missing characters)\n"
-                    "• Wrong format\n\n"
-                    "Try again or /cancel",
-                    parse_mode="Markdown"
+                    "❌ *Token invalid or revoked.*\n\n"
+                    "Check the token, then try again or /cancel.",
+                    parse_mode="Markdown",
                 )
-                return  # keep state so they can retry
+                return
 
-            # Save
             set_config("bot_token", new_token)
             user_states.pop(user.id, None)
 
-            # Try to notify admins via NEW bot first (so we know it works)
             try:
-                from telegram import Bot as TempBot
-                temp = TempBot(token=new_token)
+                temp = Bot(token=new_token)
                 async with temp:
                     for oid in all_owners():
                         try:
                             await temp.send_message(
                                 oid,
-                                f"🔑 *Bot token changed*\n\n"
-                                f"New bot: @{info['username']}\n"
-                                f"ID: `{info['id']}`\n"
-                                f"Name: {info['name']}\n\n"
-                                f"🔄 Restarting in 3 seconds…",
-                                parse_mode="Markdown"
+                                f"🔑 Token changed.\n\nNew bot: @{info['username']}\n"
+                                f"ID: `{info['id']}`\n\n🔄 Restarting in 3s…",
+                                parse_mode="Markdown",
                             )
                         except Exception:
                             pass
@@ -1165,17 +1159,13 @@ async def on_message(update, context):
 
             await msg.reply_text(
                 f"✅ *Token verified & saved!*\n\n"
-                f"New bot: @{info['username']}\n"
-                f"ID: `{info['id']}`\n\n"
-                f"🔄 *Restarting in 3 seconds...*\n\n"
-                f"⚠️ If this is a *different* bot, do `/start` on it\n"
-                f"after it comes online.",
-                parse_mode="Markdown"
+                f"New bot: @{info['username']}\nID: `{info['id']}`\n\n"
+                f"🔄 *Restarting in 3 seconds...*",
+                parse_mode="Markdown",
             )
             asyncio.create_task(delayed_restart(3))
             return
 
-        # ---- EMOJI ADD ----
         if action in ("add_emoji", "bulk_add"):
             cid = st["chat_id"]
             tokens = parse_emoji_tokens(msg.text or "")
@@ -1200,7 +1190,6 @@ async def on_message(update, context):
             await msg.reply_text(" ".join(parts), parse_mode="Markdown")
             return
 
-    # ---- Auto-react in groups ----
     chat = update.effective_chat
     if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         return
@@ -1249,8 +1238,7 @@ async def on_my_chat_member(update, context):
         ensure_chat(chat.id, chat.title or "Untitled", chat.type, actor.id)
         note = (
             f"✅ *Bot added*\n{chat.title}\n`{chat.id}`\n"
-            f"By {actor.first_name} (`{actor.id}`)\n"
-            f"50 emojis loaded. /admin"
+            f"By {actor.first_name} (`{actor.id}`)\n50 emojis loaded. /admin"
         )
         for oid in all_owners():
             try:
@@ -1316,6 +1304,9 @@ async def post_init(app):
 # MAIN
 # ============================================================================
 def main():
+    # ✅ Start health check server FIRST (before bot) so Railway sees a port
+    launch_health_thread()
+
     init_db()
     add_owner(ADMIN_ID)
 
@@ -1351,11 +1342,11 @@ def main():
     )
 
     print("\n" + "=" * 64)
-    print("  🤖 Bot running — Full Edition")
+    print("  🤖 Bot running — Railway-Ready Edition")
     print("=" * 64)
     print(f"  Owner: {ADMIN_ID}")
-    print("  ADMIN: /admin → 🔑 Bot Token → change anytime")
-    print("  Token auto-restarts bot. Bad tokens rejected.")
+    print(f"  Health port: {PORT}")
+    print("  ADMIN: /admin → full panel")
     print("=" * 64 + "\n")
 
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
